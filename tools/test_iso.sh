@@ -12,7 +12,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 VM_NAME="amicachy-test"
 RAM=4096
 CPUS=2
-DISK_SIZE=40  # GiB — enough for EFI + root + data partitions
+DISK_SIZE=64  # GiB — fits EFI + root + bundled assets with headroom
 
 usage() {
     echo "Usage: $(basename "$0") [ISO_PATH]"
@@ -47,7 +47,14 @@ destroy_vm() {
     if virsh --connect qemu:///system list --all --name 2>/dev/null | grep -q "^${VM_NAME}$"; then
         echo ":: Destroying existing VM '${VM_NAME}'..."
         virsh --connect qemu:///system destroy "$VM_NAME" 2>/dev/null || true
-        virsh --connect qemu:///system undefine "$VM_NAME" --nvram --remove-all-storage 2>/dev/null || true
+        # NEVER use --remove-all-storage here: it would delete every volume
+        # libvirt knows about for this domain, including the ISO the user
+        # passed in (we attach it as a 'disk' volume, not a CD-ROM, to mimic
+        # a USB stick). Drop only the domain + NVRAM, then remove our scratch
+        # qcow2 explicitly via the storage pool API.
+        virsh --connect qemu:///system undefine "$VM_NAME" --nvram 2>/dev/null || true
+        virsh --connect qemu:///system vol-delete --pool default \
+            "${VM_NAME}.qcow2" 2>/dev/null || true
     fi
 }
 
@@ -60,7 +67,9 @@ for arg in "$@"; do
         -h|--help) usage ;;
         *)
             if [[ -f "$arg" ]]; then
-                ISO_PATH="$arg"
+                # libvirt expects an absolute path; relative ones are
+                # interpreted against the storage pool, not the cwd.
+                ISO_PATH="$(realpath "$arg")"
             else
                 echo "ERROR: File not found: $arg" >&2
                 exit 1

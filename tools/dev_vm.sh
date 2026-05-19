@@ -169,6 +169,8 @@ sync_files() {
                     "$MNT/usr/bin/amicachy-installer" \
                     "$MNT/usr/bin/amicachy-earlystartup" \
                     "$MNT/usr/bin/amicachy-fetch-asset" \
+                    "$MNT/usr/bin/amicachy-link-host-assets" \
+                    "$MNT/usr/bin/amicachy-seed-assets" \
                     "$MNT/usr/bin/start_dev_env.sh" 2>/dev/null || true
 
     # 5. Fix ownership: rsync -a preserves host uid which maps to amiga (1000)
@@ -533,6 +535,72 @@ cmd_boot() {
         DISPLAY_ARGS="-display gtk,gl=on"
     fi
 
+    # virtiofs share for host-side ROMs/HDFs (read-only by default).
+    # Mirrors the guest's /run/host-amiga to ASSET_DIR on the host.
+    # Only enabled when both ASSET_DIR and a virtiofsd binary are present;
+    # otherwise the VM boots normally with no shared assets.
+    local ASSET_DIR="${ASSET_DIR:-$HOME/Amiberry}"
+    local VIRTIOFSD_BIN=""
+    local VIRTIOFS_SOCK="${DEV_DIR}/virtiofs-assets.sock"
+    local VIRTIOFS_PID=""
+    local VIRTIOFS_QEMU_ARGS=()
+    local MEM_BACKEND_ARGS=()
+    local RW_LABEL="rw"
+    for cand in /usr/lib/virtiofsd /usr/libexec/virtiofsd /usr/lib/qemu/virtiofsd "$(command -v virtiofsd 2>/dev/null)"; do
+        [[ -n "$cand" && -x "$cand" ]] && { VIRTIOFSD_BIN="$cand"; break; }
+    done
+    if [[ -d "$ASSET_DIR" && -n "$VIRTIOFSD_BIN" ]]; then
+        # RW by default (opt-in to read-only via ASSET_RO=1).
+        local RW_FLAG=""
+        if [[ "${ASSET_RO:-0}" == "1" ]]; then
+            RW_FLAG="--readonly"
+            RW_LABEL="ro"
+        fi
+        # Reap any orphan virtiofsd that might still hold the pidfile lock
+        # (e.g. a prior boot whose QEMU crashed before our trap fired).
+        if [[ -f "${VIRTIOFS_SOCK}.pid" ]]; then
+            local _stale_pid
+            _stale_pid="$(cat "${VIRTIOFS_SOCK}.pid" 2>/dev/null || true)"
+            [[ -n "$_stale_pid" ]] && kill "$_stale_pid" 2>/dev/null || true
+        fi
+        pkill -f "virtiofsd .* --socket-path=${VIRTIOFS_SOCK}" 2>/dev/null || true
+        rm -f "$VIRTIOFS_SOCK" "${VIRTIOFS_SOCK}.pid"
+        echo ":: Starting virtiofsd ($RW_LABEL): $ASSET_DIR -> guest tag 'amicachy-assets'"
+        "$VIRTIOFSD_BIN" \
+            --socket-path="$VIRTIOFS_SOCK" \
+            --shared-dir="$ASSET_DIR" \
+            --sandbox=none \
+            $RW_FLAG \
+            >"${DEV_DIR}/virtiofsd.log" 2>&1 &
+        VIRTIOFS_PID=$!
+        # Wait for socket. Use pre-increment so the arithmetic command never
+        # returns a non-zero status (post-increment from 0 would trip set -e).
+        local _vtries=0
+        while [[ ! -S "$VIRTIOFS_SOCK" && $_vtries -lt 40 ]]; do
+            sleep 0.1
+            ((++_vtries))
+        done
+        if [[ -S "$VIRTIOFS_SOCK" ]]; then
+            MEM_BACKEND_ARGS=(
+                -object "memory-backend-memfd,id=mem,size=${RAM}M,share=on"
+                -numa "node,memdev=mem"
+            )
+            VIRTIOFS_QEMU_ARGS=(
+                -chardev "socket,id=char-assets,path=${VIRTIOFS_SOCK}"
+                -device "vhost-user-fs-pci,queue-size=1024,chardev=char-assets,tag=amicachy-assets"
+            )
+        else
+            echo "   WARN: virtiofsd socket did not appear; booting WITHOUT host share."
+            echo "   See ${DEV_DIR}/virtiofsd.log for details."
+            kill "$VIRTIOFS_PID" 2>/dev/null || true
+            VIRTIOFS_PID=""
+        fi
+    elif [[ ! -d "$ASSET_DIR" ]]; then
+        echo ":: ASSET_DIR='$ASSET_DIR' not found — booting WITHOUT host share."
+    elif [[ -z "$VIRTIOFSD_BIN" ]]; then
+        echo ":: virtiofsd not installed — booting WITHOUT host share. (pacman -S virtiofsd)"
+    fi
+
     # Serial logs:
     #   ttyS0 -> boot.log:    firmware / early-boot output. Mostly empty
     #                         because we do NOT pass console=ttyS0 (Plymouth
@@ -550,6 +618,7 @@ cmd_boot() {
     echo "   Journal: $JOURNAL_LOG  (ttyS1 — systemd journal)"
     echo "   Serial:  $BOOT_LOG     (ttyS0 — firmware/early boot)"
     echo "   SSH:     ssh -p 2222 amiga@localhost (password: amiga)"
+    [[ -n "$VIRTIOFS_PID" ]] && echo "   Assets:  $ASSET_DIR ($RW_LABEL via virtiofs, mounted as /run/host-amiga)"
     echo ""
     echo "   Tip: In another terminal, run: $0 log              # journal"
     echo "        $0 log --serial    # raw ttyS0"
@@ -590,12 +659,14 @@ except Exception as e:
         -cpu host \
         -m "$RAM" \
         -smp "$CPUS" \
+        "${MEM_BACKEND_ARGS[@]}" \
         -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
         -drive if=pflash,format=raw,file="$OVMF_VARS" \
-        -drive file="$DISK",format=qcow2,if=virtio,cache=writethrough \
+        -drive file="$DISK",format=qcow2,if=none,id=hd0,cache=writethrough \
+        -device virtio-blk-pci,drive=hd0,bootindex=1 \
         -device "$VGA_DEVICE" \
         $DISPLAY_ARGS \
-        -device virtio-net-pci,netdev=net0 \
+        -device virtio-net-pci,netdev=net0,bootindex=99 \
         -netdev user,id=net0,hostfwd=tcp::2222-:22 \
         "${AUDIO_ARGS[@]}" \
         -device ich9-intel-hda \
@@ -604,6 +675,7 @@ except Exception as e:
         -serial file:"$JOURNAL_LOG" \
         -usb \
         -device usb-tablet \
+        "${VIRTIOFS_QEMU_ARGS[@]}" \
         -qmp unix:"$QMP_SOCK",server,nowait &
 
     local QEMU_PID=$!
@@ -636,6 +708,13 @@ except Exception as e:
         wait "$QEMU_PID" 2>/dev/null
     done
     rm -f "$QMP_SOCK"
+
+    # Tear down virtiofsd if we started it.
+    if [[ -n "$VIRTIOFS_PID" ]]; then
+        kill "$VIRTIOFS_PID" 2>/dev/null || true
+        wait "$VIRTIOFS_PID" 2>/dev/null || true
+        rm -f "$VIRTIOFS_SOCK" "${VIRTIOFS_SOCK}.pid"
+    fi
     trap - INT TERM
 }
 
@@ -725,6 +804,13 @@ cmd_install() {
 
                 echo ':: Copying packages into VM disk...'
                 cp -v /work/dev/.install-staging/*.pkg.tar.zst \"$MNT/var/cache/pacman/pkg/\"
+
+                # Refresh the chroot's pacman DB so new deps introduced by
+                # the local package can be resolved against current mirrors
+                # (the disk's DB is frozen at create-time and may point at
+                # versions the mirrors no longer carry).
+                echo ':: Refreshing chroot pacman DB...'
+                arch-chroot \"$MNT\" pacman -Sy --noconfirm
 
                 echo ':: Running arch-chroot pacman -U...'
                 arch-chroot \"$MNT\" pacman -U ${chroot_pkgs[*]} --noconfirm
@@ -816,6 +902,343 @@ cmd_log() {
 }
 
 # ---------------------------------------------------------------------------
+# boot-iso — Boot a built ISO under plain QEMU (same hardware setup as
+#            'boot'), so we get virtio-vga-gl, host CPU and direct keyboard
+#            instead of the libvirt+spice path that ate F5 keypresses.
+# ---------------------------------------------------------------------------
+
+cmd_boot_iso() {
+    local iso_path="${1:-}"
+    [[ -n "$iso_path" ]] || die "Usage: $0 boot-iso <ISO_PATH> [--scratch PATH] [--reset-scratch] [--persist [PATH]] [--persist-size SIZE] [--reset-persist]"
+    [[ -f "$iso_path" ]] || die "ISO not found: $iso_path"
+    iso_path="$(realpath "$iso_path")"
+
+    local SCRATCH="${DEV_DIR}/test-iso-scratch.qcow2"
+    local OVMF_VARS_TI="${DEV_DIR}/OVMF_VARS-test-iso.fd"
+    local SCRATCH_SIZE="${SCRATCH_SIZE:-64G}"
+    local RESET_SCRATCH=0
+    # Persistent data partition (label AMICACHY_DATA) attached as a second
+    # USB stick. Lets the live ISO behave like a real pendrive with a
+    # second writable partition.
+    local PERSIST=""           # path to .img file; empty = disabled
+    local PERSIST_SIZE="${PERSIST_SIZE:-32G}"
+    local PERSIST_FS="${PERSIST_FS:-ntfs}"   # ntfs | exfat | ext4
+    local RESET_PERSIST=0
+    local PERSIST_DEFAULT="${DEV_DIR}/test-iso-persist.img"
+
+    shift
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --scratch)       SCRATCH="$2"; shift 2 ;;
+            --reset-scratch) RESET_SCRATCH=1; shift ;;
+            --persist)
+                # Optional argument: if next arg looks like a flag or is missing,
+                # use the default path.
+                if [[ $# -ge 2 && "$2" != --* ]]; then
+                    PERSIST="$2"; shift 2
+                else
+                    PERSIST="$PERSIST_DEFAULT"; shift
+                fi
+                ;;
+            --persist-size)  PERSIST_SIZE="$2"; shift 2 ;;
+            --persist-fs)    PERSIST_FS="$2"; shift 2 ;;
+            --reset-persist) RESET_PERSIST=1; shift ;;
+            *) die "Unknown boot-iso option: $1" ;;
+        esac
+    done
+
+    require_cmd qemu-system-x86_64 qemu-img
+
+    if [[ $RESET_SCRATCH -eq 1 ]]; then
+        rm -f "$SCRATCH" "$OVMF_VARS_TI"
+    fi
+    mkdir -p "$DEV_DIR"
+    if [[ ! -f "$SCRATCH" ]]; then
+        echo ":: Creating scratch qcow2 ($SCRATCH_SIZE) at $SCRATCH"
+        qemu-img create -f qcow2 "$SCRATCH" "$SCRATCH_SIZE" >/dev/null
+    fi
+
+    # Build the persistent data image on demand: a raw file with the
+    # AMICACHY_DATA label, exactly the layout amicachy-persistent-data
+    # expects on a real pendrive's second partition. Filesystem is
+    # selectable via --persist-fs (default ntfs to match the pendrive
+    # builder, so testing matches what users will see).
+    local PERSIST_QEMU_ARGS=()
+    if [[ -n "$PERSIST" ]]; then
+        case "$PERSIST_FS" in
+            ext4)  require_cmd mkfs.ext4 ;;
+            ntfs)  require_cmd mkfs.ntfs ;;
+            exfat) require_cmd mkfs.exfat ;;
+            *) die "--persist-fs must be ntfs|exfat|ext4 (got: $PERSIST_FS)" ;;
+        esac
+        if [[ $RESET_PERSIST -eq 1 ]]; then
+            rm -f "$PERSIST"
+        fi
+        if [[ ! -f "$PERSIST" ]]; then
+            echo ":: Creating persistent data image ($PERSIST_SIZE, $PERSIST_FS) at $PERSIST"
+            qemu-img create -f raw "$PERSIST" "$PERSIST_SIZE" >/dev/null
+            case "$PERSIST_FS" in
+                ext4)  mkfs.ext4 -q -L AMICACHY_DATA -E root_owner=1000:1000 "$PERSIST" ;;
+                ntfs)  mkfs.ntfs -Q -L AMICACHY_DATA -F "$PERSIST" >/dev/null ;;
+                exfat) mkfs.exfat -L AMICACHY_DATA "$PERSIST" >/dev/null ;;
+            esac
+        fi
+        PERSIST_QEMU_ARGS=(
+            -drive "file=${PERSIST},format=raw,if=none,id=persist0"
+            -device "usb-storage,bus=xhci.0,drive=persist0,removable=on"
+        )
+    fi
+
+    local OVMF_CODE
+    OVMF_CODE="$(find_ovmf_code)"
+    if [[ ! -f "$OVMF_VARS_TI" ]]; then
+        cp "$(find_ovmf_vars)" "$OVMF_VARS_TI"
+    fi
+
+    local AUDIO_ARGS=()
+    if pgrep -x pipewire &>/dev/null; then
+        AUDIO_ARGS=(-audiodev pipewire,id=snd0)
+    elif pgrep -x pulseaudio &>/dev/null; then
+        AUDIO_ARGS=(-audiodev pa,id=snd0)
+    else
+        AUDIO_ARGS=(-audiodev sdl,id=snd0)
+    fi
+
+    local VGA_DEVICE DISPLAY_ARGS
+    # grab-on-hover keeps the host WM from stealing keys (F5, function keys,
+    # super, etc.) when the QEMU window has the pointer over it.
+    if [[ "${DISPLAY_MODE:-auto}" == "safe" ]]; then
+        VGA_DEVICE="virtio-vga"
+        DISPLAY_ARGS="-display gtk,grab-on-hover=on"
+    else
+        VGA_DEVICE="virtio-vga-gl"
+        DISPLAY_ARGS="-display gtk,gl=on,grab-on-hover=on"
+    fi
+
+    # Capture both serial ports to files so we can inspect kernel output and
+    # any journal that the live ISO writes to ttyS0/ttyS1 post-mortem.
+    local SERIAL_LOG="${DEV_DIR}/iso-serial.log"
+    local JOURNAL_LOG="${DEV_DIR}/iso-journal.log"
+    : > "$SERIAL_LOG"
+    : > "$JOURNAL_LOG"
+
+    echo ":: Booting ISO under QEMU/KVM (no libvirt, no spice)"
+    echo "   ISO:     $iso_path"
+    echo "   Scratch: $SCRATCH ($SCRATCH_SIZE virtual)"
+    [[ -n "$PERSIST" ]] && echo "   Persist: $PERSIST ($PERSIST_SIZE, ext4 LABEL=AMICACHY_DATA)"
+    echo "   RAM: ${RAM}M | CPUs: ${CPUS} | Audio: ${AUDIO_ARGS[1]%%,*}"
+    echo "   Serial:  $SERIAL_LOG    (ttyS0 — kernel/firmware)"
+    echo "   Journal: $JOURNAL_LOG   (ttyS1 — systemd journal if forwarded)"
+    echo "   SSH:     ssh -p 2223 amiga@localhost (live, password 'amiga')"
+    echo "   Tip: F5 (Early Startup) goes straight to the guest now."
+    echo "        --reset-scratch / --reset-persist wipe the corresponding image."
+    echo ""
+
+    exec qemu-system-x86_64 \
+        -enable-kvm \
+        -machine q35 \
+        -cpu host \
+        -m "$RAM" \
+        -smp "$CPUS" \
+        -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+        -drive if=pflash,format=raw,file="$OVMF_VARS_TI" \
+        -drive file="$iso_path",format=raw,if=none,id=usb0,readonly=on \
+        -device qemu-xhci,id=xhci \
+        -device usb-storage,bus=xhci.0,drive=usb0,bootindex=1,removable=on \
+        "${PERSIST_QEMU_ARGS[@]}" \
+        -drive file="$SCRATCH",format=qcow2,if=none,id=hd0,cache=writethrough \
+        -device virtio-blk-pci,drive=hd0,bootindex=2 \
+        -device "$VGA_DEVICE" \
+        $DISPLAY_ARGS \
+        -device virtio-net-pci,netdev=net0 \
+        -netdev user,id=net0,hostfwd=tcp::2223-:22 \
+        "${AUDIO_ARGS[@]}" \
+        -device ich9-intel-hda \
+        -device hda-duplex,audiodev=snd0 \
+        -serial file:"$SERIAL_LOG" \
+        -serial file:"$JOURNAL_LOG" \
+        -usb \
+        -device usb-tablet
+}
+
+# ---------------------------------------------------------------------------
+# boot-img — Boot a pendrive .img (output of build_pendrive.sh) under QEMU
+#            as if it were the real USB stick. Copies the .img to a
+#            scratch location so the original stays pristine, optionally
+#            grows the copy to simulate a larger physical pendrive (so
+#            amicachy-grow-data.service has free space to expand into).
+# ---------------------------------------------------------------------------
+
+cmd_boot_img() {
+    local img_path="${1:-}"
+    [[ -n "$img_path" ]] || die "Usage: $0 boot-img <PENDRIVE_IMG> [--disk-size SIZE] [--reset]"
+    [[ -f "$img_path" ]] || die "Pendrive image not found: $img_path"
+    img_path="$(realpath "$img_path")"
+
+    local SIM_SIZE="8G"
+    local RESET_IMG=0
+    local DEBUG=0
+
+    shift
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --disk-size) SIM_SIZE="$2"; shift 2 ;;
+            --reset)     RESET_IMG=1; shift ;;
+            --debug)     DEBUG=1; shift ;;
+            *) die "Unknown boot-img option: $1" ;;
+        esac
+    done
+
+    require_cmd qemu-system-x86_64 qemu-img numfmt
+
+    mkdir -p "$DEV_DIR"
+    local TEST_IMG="${DEV_DIR}/$(basename "${img_path%.img}")-test.img"
+    local OVMF_VARS_BI="${DEV_DIR}/OVMF_VARS-boot-img.fd"
+
+    if [[ $RESET_IMG -eq 1 ]]; then
+        rm -f "$TEST_IMG" "$OVMF_VARS_BI"
+    fi
+
+    # Refresh the test image if the source .img is newer, otherwise reuse
+    # so the autogrow result and any user state persist across boots.
+    if [[ ! -f "$TEST_IMG" || "$img_path" -nt "$TEST_IMG" ]]; then
+        echo ":: Copying $img_path -> $TEST_IMG"
+        cp --reflink=auto "$img_path" "$TEST_IMG"
+    else
+        echo ":: Reusing existing $TEST_IMG (pass --reset to start over)"
+    fi
+
+    # Grow the copy to SIM_SIZE so amicachy-grow-data has room to expand
+    # into. Refuse to shrink — that would lop off the seed partition.
+    local IMG_BYTES SIM_BYTES
+    IMG_BYTES="$(stat -c %s "$TEST_IMG")"
+    SIM_BYTES="$(numfmt --from=iec "$SIM_SIZE" 2>/dev/null || echo 0)"
+    if (( SIM_BYTES == 0 )); then
+        die "--disk-size '$SIM_SIZE' is not a valid size (e.g. 8G, 512M)"
+    fi
+    if (( SIM_BYTES < IMG_BYTES )); then
+        die "--disk-size $SIM_SIZE is smaller than the source .img ($(numfmt --to=iec --suffix=B "$IMG_BYTES")); use a larger value"
+    fi
+    if (( SIM_BYTES > IMG_BYTES )); then
+        echo ":: Resizing $TEST_IMG to $SIM_SIZE (simulated pendrive size)"
+        qemu-img resize -f raw "$TEST_IMG" "$SIM_BYTES" >/dev/null
+    fi
+
+    # --debug: rewrite the systemd-boot loader entries inside the ESP to
+    # drop "quiet splash loglevel=0" and add console=ttyS0+console=tty1
+    # so every kernel/userspace message is captured in img-serial.log
+    # (and visible on screen) without us having to mash 'e' at the menu.
+    if [[ $DEBUG -eq 1 ]]; then
+        require_cmd losetup mount umount sed sudo
+        echo ":: --debug enabled, patching systemd-boot entries for verbose console"
+        local DBG_LOOP DBG_MNT DBG_ESP
+        DBG_LOOP="$(sudo losetup --find --show -P "$TEST_IMG")"
+        # ESP is the FAT32 partition; pick whichever loop partition contains loader/
+        DBG_MNT="$(mktemp -d /tmp/amicachy-boot-img-esp.XXXXXX)"
+        DBG_ESP=""
+        for p in "${DBG_LOOP}"p*; do
+            [[ -b "$p" ]] || continue
+            if sudo mount -o ro "$p" "$DBG_MNT" 2>/dev/null; then
+                if [[ -d "$DBG_MNT/loader/entries" ]]; then
+                    sudo umount "$DBG_MNT"
+                    DBG_ESP="$p"
+                    break
+                fi
+                sudo umount "$DBG_MNT"
+            fi
+        done
+        if [[ -z "$DBG_ESP" ]]; then
+            sudo losetup -d "$DBG_LOOP"
+            rmdir "$DBG_MNT"
+            die "--debug: could not find loader/entries on any partition of $TEST_IMG"
+        fi
+        sudo mount "$DBG_ESP" "$DBG_MNT"
+        # Replace silencing flags with verbose console. Idempotent: if we
+        # already patched, the sed is a no-op.
+        sudo sed -i -E '
+            s/\bquiet\b//g;
+            s/\bsplash\b//g;
+            s/\bloglevel=0\b//g;
+            s/\brd\.systemd\.show_status=false\b/rd.systemd.show_status=true/g;
+            s/\brd\.udev\.log_priority=3\b/rd.udev.log_priority=info/g;
+            s/\budev\.log_priority=3\b/udev.log_priority=info/g;
+            s/\bsystemd\.show_status=false\b/systemd.show_status=true/g;
+            s/\bvt\.global_cursor_default=0\b//g;
+            s/\blogo\.nologo\b//g;
+            /^options /{ /console=ttyS0/!s/$/ console=ttyS0,115200n8 console=tty1/ }
+        ' "$DBG_MNT"/loader/entries/*.conf
+        echo "   Patched entries:"
+        sudo grep -H "^options " "$DBG_MNT"/loader/entries/*.conf | sed 's|^|     |'
+        sync
+        sudo umount "$DBG_MNT" && rmdir "$DBG_MNT"
+        sudo losetup -d "$DBG_LOOP"
+    fi
+
+    local OVMF_CODE
+    OVMF_CODE="$(find_ovmf_code)"
+    if [[ ! -f "$OVMF_VARS_BI" ]]; then
+        cp "$(find_ovmf_vars)" "$OVMF_VARS_BI"
+    fi
+
+    local AUDIO_ARGS=()
+    if pgrep -x pipewire &>/dev/null; then
+        AUDIO_ARGS=(-audiodev pipewire,id=snd0)
+    elif pgrep -x pulseaudio &>/dev/null; then
+        AUDIO_ARGS=(-audiodev pa,id=snd0)
+    else
+        AUDIO_ARGS=(-audiodev sdl,id=snd0)
+    fi
+
+    local VGA_DEVICE DISPLAY_ARGS
+    if [[ "${DISPLAY_MODE:-auto}" == "safe" ]]; then
+        VGA_DEVICE="virtio-vga"
+        DISPLAY_ARGS="-display gtk,grab-on-hover=on"
+    else
+        VGA_DEVICE="virtio-vga-gl"
+        DISPLAY_ARGS="-display gtk,gl=on,grab-on-hover=on"
+    fi
+
+    local SERIAL_LOG="${DEV_DIR}/img-serial.log"
+    local JOURNAL_LOG="${DEV_DIR}/img-journal.log"
+    : > "$SERIAL_LOG"
+    : > "$JOURNAL_LOG"
+
+    echo ":: Booting pendrive image under QEMU/KVM as USB stick"
+    echo "   Source:    $img_path ($(numfmt --to=iec --suffix=B "$IMG_BYTES"))"
+    echo "   Test img:  $TEST_IMG ($SIM_SIZE simulated)"
+    echo "   RAM: ${RAM}M | CPUs: ${CPUS} | Audio: ${AUDIO_ARGS[1]%%,*}"
+    echo "   Serial:    $SERIAL_LOG    (ttyS0 — kernel)"
+    echo "   Journal:   $JOURNAL_LOG   (ttyS1 — systemd journal)"
+    echo "   SSH:       ssh -p 2223 amiga@localhost (live, password 'amiga')"
+    echo "   Tip:       inside the live, 'journalctl -u amicachy-grow-data --no-pager'"
+    echo "              shows whether autogrow ran and what it did."
+    echo ""
+
+    exec qemu-system-x86_64 \
+        -enable-kvm \
+        -machine q35 \
+        -cpu host \
+        -m "$RAM" \
+        -smp "$CPUS" \
+        -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+        -drive if=pflash,format=raw,file="$OVMF_VARS_BI" \
+        -drive file="$TEST_IMG",format=raw,if=none,id=usb0 \
+        -device qemu-xhci,id=xhci \
+        -device usb-storage,bus=xhci.0,drive=usb0,bootindex=1,removable=on \
+        -device "$VGA_DEVICE" \
+        $DISPLAY_ARGS \
+        -device virtio-net-pci,netdev=net0 \
+        -netdev user,id=net0,hostfwd=tcp::2223-:22 \
+        "${AUDIO_ARGS[@]}" \
+        -device ich9-intel-hda \
+        -device hda-duplex,audiodev=snd0 \
+        -serial file:"$SERIAL_LOG" \
+        -serial file:"$JOURNAL_LOG" \
+        -usb \
+        -device usb-tablet
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -829,6 +1252,26 @@ Commands:
   create    Create the dev disk and install the system (one-time, uses Docker)
   sync      Sync airootfs + boot entries to the disk (fast, seconds)
   boot      Launch the VM with QEMU/KVM + UEFI
+  boot-iso  Boot a built ISO under the same QEMU/KVM setup as 'boot', with
+            a separate scratch qcow2 as install target. Same hardware
+            (virtio-vga-gl, host CPU, direct keyboard) so F5 etc. work.
+            Usage:    $0 boot-iso <ISO_PATH> [--scratch PATH] [--reset-scratch]
+                          [--persist [PATH]] [--persist-size SIZE] [--reset-persist]
+            Env vars: SCRATCH_SIZE (default 64G), PERSIST_SIZE (default 32G)
+            --persist attaches a second 'USB stick' formatted ext4 with
+            label AMICACHY_DATA, so the live ISO behaves like a real
+            pendrive with a persistent data partition.
+  boot-img  Boot a pendrive .img (output of build_pendrive.sh) as a USB
+            stick. Copies the .img to dev/ so the original stays pristine,
+            optionally grows the copy to simulate a larger physical
+            pendrive so amicachy-grow-data.service has room to expand.
+            Usage:    $0 boot-img <PENDRIVE_IMG> [--disk-size SIZE] [--reset] [--debug]
+            Defaults: --disk-size 8G   (must be >= source .img size)
+            --reset wipes the cached copy and starts over from the source.
+            --debug  patches the systemd-boot entries in the test image to
+                     drop "quiet splash" + add console=ttyS0,115200n8 so
+                     every kernel/journal message is captured in
+                     dev/img-serial.log (needs sudo to loop-mount the ESP).
   install   Install packages into the VM: local .pkg.tar.zst or repo names (uses Docker)
   log       Tail VM logs. Default: systemd journal (ttyS1).
             Flags: --serial (ttyS0)  --journal (default)  --full (cat)
@@ -867,6 +1310,8 @@ case "${1:-}" in
     create)  cmd_create  ;;
     sync)    cmd_sync    ;;
     boot)    cmd_boot    ;;
+    boot-iso) shift; cmd_boot_iso "$@" ;;
+    boot-img) shift; cmd_boot_img "$@" ;;
     install) shift; cmd_install "$@" ;;
     log)     shift; cmd_log "$@" ;;
     shell)   cmd_shell   ;;
